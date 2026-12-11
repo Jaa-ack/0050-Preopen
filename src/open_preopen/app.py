@@ -6,6 +6,7 @@ from hashlib import sha256
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -16,7 +17,7 @@ import pandas as pd
 from open_preopen.inputs import cutoff_for, demo_data, feature_prices, features, read_inputs, read_optional
 from twquant.horizon_v3 import V3_TASK, predict_portable_v3
 from twquant.horizon_v7_portable import V7_TASK_0830, load_portable_v7, predict_portable_v7
-from twquant.opening_horizons import HORIZONS, build_targets
+from twquant.opening_horizons import HORIZONS
 from twquant.universe import DEFAULT_EVALUATION_TICKERS, TRAINING_TICKERS
 
 ROOT = Path(__file__).resolve().parent / 'public'
@@ -47,6 +48,7 @@ def forecast(models, prices, calendar, anchor, tickers, feeds=None, as_of=None):
     if current.empty:
         raise ValueError('No eligible anchor prices by the decision cutoff')
     sources = feeds or {}
+    reference = current.set_index('ticker')['close'].to_dict()
     eligible = set(current['ticker']) & set(tickers)
     probabilities = {}
     if eligible:
@@ -70,7 +72,8 @@ def forecast(models, prices, calendar, anchor, tickers, feeds=None, as_of=None):
             call = probabilities.get((ticker, horizon))
             direction = None if call is None else 'up' if call['probability_up'] >= call['threshold'] else 'not_up'
             rows.append(dict(ticker=ticker, horizon=horizon, target_date=target_day, direction=direction,
-                             probability_up=None if call is None else call['probability_up'], actual_up=None))
+                             probability_up=None if call is None else call['probability_up'],
+                             reference_close=reference.get(ticker), actual_up=None))
     return dict(anchor=anchor.date().isoformat(), cutoff=cutoff.isoformat(), as_of=as_of.isoformat(),
                 sources=sorted(sources), rows=rows)
 
@@ -79,19 +82,25 @@ def settle(result, prices, calendar, as_of):
     anchor = pd.Timestamp(result['anchor'])
     if result['evidence'] == 'synthetic_demo':
         raise ValueError('Synthetic results cannot be settled using market prices')
-    tickers = list(dict.fromkeys(row['ticker'] for row in result['rows']))
-    eligible = prices.loc[prices['available_at'].le(as_of)]
-    answers = build_targets(eligible, calendar, tickers)
-    answers = answers.loc[answers['date'].eq(anchor)].set_index('ticker')
+    pos = calendar.get_loc(anchor)
+    observed = prices['volume'].gt(0) | prices['ticker'].eq('IX0001')
+    ready = observed & prices['open'].gt(0) & prices['available_at'].le(as_of)
+    answers = prices.loc[ready].set_index(['date', 'ticker'])['open']
     for row in result['rows']:
         horizon = int(row['horizon'])
-        actual = answers.at[row['ticker'], f'return_{horizon}']
-        target = answers.at[row['ticker'], f'target_date_{horizon}']
-        target_date = target.date().isoformat() if pd.notna(target) else None
+        if horizon not in HORIZONS:
+            raise ValueError('Unknown forecast horizon')
+        target = calendar[pos + horizon] if pos + horizon < len(calendar) else None
+        target_date = target.date().isoformat() if target is not None else None
         if row['target_date'] is not None and row['target_date'] != target_date:
             raise ValueError('Settlement calendar disagrees with the original forecast')
         row['target_date'] = target_date
-        row['actual_up'] = bool(actual > 0) if pd.notna(actual) else None
+        opening = answers.get((target, row['ticker']))
+        reference = row.get('reference_close')
+        if 'reference_close' not in row:
+            raise ValueError('This preview result has no saved reference close. Produce a new forecast first.')
+        row['actual_up'] = (bool(opening > reference) if opening is not None and reference is not None
+                            and math.isfinite(opening) and math.isfinite(reference) and reference > 0 else None)
     return result
 
 

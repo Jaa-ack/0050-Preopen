@@ -4,12 +4,14 @@ import argparse
 from hashlib import sha256
 from importlib.metadata import packages_distributions, distribution
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+import time
 from urllib.request import urlopen
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -47,7 +49,6 @@ def smoke(executable, temp):
     with log.open('w+', encoding='utf-8') as stream:
         with subprocess.Popen([executable, 'serve', '--result', output, '--port', '0', '--no-browser'],
                               stdout=stream, stderr=stream, cwd=temp) as server:
-            import time
             deadline = time.monotonic() + 70
             try:
                 while time.monotonic() < deadline and server.poll() is None:
@@ -90,7 +91,7 @@ def build(weights, name, output):
         extract_models(weights, models)
         entry = temp / 'launch.py'
         entry.write_text('from open_preopen.app import main\nmain()\n', encoding='utf-8')
-        env = dict(__import__('os').environ, PYTHONHASHSEED='0')
+        env = dict(os.environ, PYTHONHASHSEED='0', PYINSTALLER_CONFIG_DIR=str(temp / 'config'))
         subprocess.run(
             [sys.executable, '-m', 'PyInstaller', '--onefile', '--clean', '--noupx', '--name', '0050-preopen',
              '--distpath', str(temp / 'dist'), '--workpath', str(temp / 'work'), '--specpath', str(temp),
